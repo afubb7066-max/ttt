@@ -527,6 +527,24 @@ class App(tk.Tk):
                             self._job_q.put(None)
                             continue
                         crf = res.get("crf")
+                        if res.get("skip"):
+                            # هیچ crf هر دو هدف را رد نکرد ⇒ انکودِ این
+                            # منبع بی‌صرفه است (خروجی بزرگ‌تر از مبدأ)؛
+                            # فایل رد می‌شود و اصل دست‌نخورده می‌ماند
+                            self._msg_q.put(
+                                "⛔ هیچ crf هدف‌ها را رد نکرد — فایل رد شد؛ "
+                                "مبدأ دست‌نخورده ماند (سطح پایین‌تر را "
+                                "امتحان کنید)")
+                            job.status = "رد شد"
+                            job.result = {"status": "skipped",
+                                          "reason": "no_crf_meets_targets",
+                                          "in_size": job.path.stat().st_size}
+                            self._job_q.put(None)
+                            continue
+                        if crf is None:
+                            self._msg_q.put(
+                                "↩ ادامه با جست‌وجوی خودکار ab-av1 "
+                                "(تک‌سنجهٔ VMAF)")
                     if crf is not None:
                         cmd = encode_cmd(job.path, out, crf, prof,
                                          preset=eff["preset"],
@@ -587,7 +605,6 @@ class App(tk.Tk):
                     job.status = "متوقف"
                     job.result = {"status": "stopped"}
                 elif ok and rc == 0:
-                    job.status = "انجام شد"
                     job.result = {
                         "in_size": job.path.stat().st_size,
                         "out_size": out.stat().st_size,
@@ -595,6 +612,22 @@ class App(tk.Tk):
                     job.result["ratio_pct"] = round(
                         100 * job.result["out_size"] /
                         job.result["in_size"], 1)
+                    # گارد حجم: خروجی از سقف سطح سختی گذشت ⇒ حذف؛ مبدأ می‌ماند
+                    if (job.result["in_size"] > 0
+                            and job.result["out_size"] * 100
+                            > job.result["in_size"] * eff["max_pct"]):
+                        _rm(out)
+                        self._msg_q.put(
+                            f"⛔ خروجی {job.result['ratio_pct']:g}٪ مبدأ شد — "
+                            f"از سقف {eff['max_pct']}٪ سطح گذشت؛ حذف شد و "
+                            "مبدأ دست‌نخورده ماند (این منبع با این تنظیمات "
+                            "بی‌صرفه است)")
+                        job.status = "رد شد"
+                        job.result["status"] = "skipped"
+                        job.result["reason"] = "size_cap"
+                        self._job_q.put(None)
+                        continue
+                    job.status = "انجام شد"
                     # پس‌بررسی: VFR مبدأ و تعداد فریم خروجی
                     try:
                         if is_vfr(job.path):
@@ -603,9 +636,19 @@ class App(tk.Tk):
                                 "⚠ منبع VFR: در مقایسهٔ کنار‌به‌کنار "
                                 "جابه‌جایی ظاهری طبیعی است؛ خود ویدیو سالم "
                                 "است. با +/- در video-compare هم‌تراز کنید.")
-                        fr = count_frames(out)
-                        if fr:
-                            job.result["out_frames"] = fr
+                        # شمارش فریم پاس دیکودِ کامل است — فقط با تیک
+                        # سنجش کیفیت؛ و مقایسهٔ واقعی با مبدأ
+                        if self.quality_var.get():
+                            fr = count_frames(out)
+                            if fr:
+                                job.result["out_frames"] = fr
+                                want = round(job.info.get("fps", 0)
+                                             * job.info.get("duration", 0))
+                                if want and fr < want * 0.98:
+                                    self._msg_q.put(
+                                        f"⚠ افت فریم: خروجی {fr} فریم در "
+                                        f"برابر {want} فریم مبدأ — انکود "
+                                        "ناقص بوده است")
                     except Exception:
                         pass
                     # سنجش کیفیت واقعی (SSIM/PSNR/XPSNR) — معیار

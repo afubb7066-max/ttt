@@ -747,7 +747,10 @@ def _probe_scores(input_path: Path, crf: float, profile: dict, eff: dict,
     log = on_line or (lambda s: None)
     cmd = [ab_av1, "sample-encode", "-i", str(input_path),
            "--crf", f"{crf:g}", "--preset", str(eff["preset"]),
-           "--xpsnr", "--and-vmaf", "0", "--stdout-format", "json",
+           # --and-vmaf در این بیلد مقدار بولی true/false می‌گیرد (نه عدد)
+           # و معنایش فقط «VMAF هم محاسبه شود» است؛ دروازهٔ هر دو هدف را
+           # خودِ حلقهٔ جست‌وجو (_probe_passes) اعمال می‌کند
+           "--xpsnr", "--and-vmaf", "true", "--stdout-format", "json",
            "--keyint", keyint, "--samples", str(eff["samples"]),
            "--sample-duration", eff["sample_duration"]]
     for a in profile["svt_args"]:
@@ -772,7 +775,7 @@ def _probe_scores(input_path: Path, crf: float, profile: dict, eff: dict,
             out_lines.append(line)          # json در stdout می‌آید
         else:
             log(line[-500:])                # بقیه: لاگ/پیشرفت
-    proc.wait()
+    rc = proc.wait()
     raw = "\n".join(out_lines).strip()
     try:
         d = json.loads(raw.splitlines()[-1]) if raw else {}
@@ -784,6 +787,12 @@ def _probe_scores(input_path: Path, crf: float, profile: dict, eff: dict,
         r["vmaf"] = round(float(d["vmaf_score"]), 2)
     if d.get("xpsnr_score") is not None:
         r["xpsnr"] = round(float(d["xpsnr_score"]), 2)
+    if rc != 0 or ("vmaf" not in r and "xpsnr" not in r):
+        # خطای ابزار (مثل آرگومان نامعتبر) ≠ «رد شدن کیفیت»؛ بدون امتیاز،
+        # ادامه دادن جست‌وجو یعنی سقوط تا crf ۵ — پس {} برمی‌گردد
+        log(f"✖ sample-encode در crf {crf:g} امتیازی نداد (rc={rc}) — "
+            "خطای ابزار، نه کیفیت")
+        return {}
     pct = d.get("predicted_encode_percent", d.get("size_percent"))
     if pct is not None:
         r["sizepct"] = round(float(pct), 2)
@@ -801,8 +810,14 @@ def search_crf(input_path: Path, profile: dict, eff: dict,
 
     برخلاف auto-encode که تک‌سنجه تصمیم می‌گیرد، اینجا هر کاندید باید
     «هر دو» هدف را رد کند — دقیقاً همان چیزی که سنجش هم‌زمان روی
-    نمونه‌ها می‌دهد. مرسوم‌ترین crf بزرگ (کوچک‌ترین حجم) که هر دو دروازه
-    را رد می‌کند برمی‌گردد؛ اگر حتی crf ۵ هم رد نشد، ۵ با پرچم passed=False.
+    نمونه‌ها می‌دهد. بزرگ‌ترین crf (کوچک‌ترین حجم) که هر دو دروازه را
+    رد کند برمی‌گردد. دو حالتِ خطا با «رد شدن کیفیت» فرق دارند:
+    - probe بی‌امتیاز (خطای ابزار/آرگومان): اگر هنوز نتیجه‌ای نداریم →
+      crf=None با fallback=True (مسیر امنِ تک‌سنجهٔ auto-encode)؛ اگر
+      نتیجهٔ قبلی داریم → جست‌وجو همان‌جا با بهترین نتیجه تمام می‌شود.
+    - هیچ crf هر دو هدف را رد نکرد: crf=None با skip=True — انکود در
+      crf پایین یعنی خروجی بزرگ‌تر از مبدأ، پس فایل رد می‌شود نه اینکه
+      بی‌صرفه انکود شود.
     """
     log = on_line or (lambda s: None)
     lo, hi = 5.0, 62.0
@@ -814,10 +829,16 @@ def search_crf(input_path: Path, profile: dict, eff: dict,
         probe = (probe_fn(mid) if probe_fn
                  else _probe_scores(input_path, mid, profile, eff, keyint,
                                     ab_av1, on_line=log))
-        if not probe:
-            log(f"✖ نمونه‌انکود crf {mid:g} جواب نداد — تلاش پایین‌تر")
-            hi = mid
-            continue
+        if not probe or ("vmaf" not in probe and "xpsnr" not in probe):
+            # خطای ابزار، نه شکست کیفیت — هرگز به‌عنوان «رد» تفسیر نشود
+            if best_crf is not None:
+                log(f"⚠ sample-encode در crf {mid:g} بی‌امتیاز شد — "
+                    f"جست‌وجو با بهترین نتیجهٔ فعلی ({best_crf:g}) بسته شد")
+                break
+            log("✖ sample-encode هیچ امتیازی نداد (خطای ابزار/آرگومان) — "
+                "بازگشت به جست‌وجوی تک‌سنجهٔ auto-encode")
+            return {"crf": None, "passed": False, "probe": {},
+                    "fallback": True, "skip": False}
         ok = _probe_passes(probe, eff)
         parts = []
         if probe.get("vmaf") is not None:
@@ -836,9 +857,12 @@ def search_crf(input_path: Path, profile: dict, eff: dict,
         if hi - lo <= 1.0:
             break
     if best_crf is None:
-        log("⚠ هیچ crf حتی ۵ هر دو هدف را رد نکرد؛ انکود در crf ۵ — "
-            "سقف حجم ممکن است رد شود")
-        best_crf, best_probe = 5.0, {}
+        # هیچ crf حتی ۵٫۹ رد نشد ⇒ هدف برای این منبع بی‌صرفه است؛
+        # انکود در crf ۵ یعنی خروجی چند برابرِ مبدأ — پس ردش کن
+        log("⛔ هیچ crf حتی ۵٫۹ هر دو هدف را رد نکرد — فایل رد می‌شود؛ "
+            "انکودِ این منبع بی‌صرفه است (سطح پایین‌تر یا انصراف)")
+        return {"crf": None, "passed": False, "probe": {},
+                "fallback": False, "skip": True}
     return {"crf": best_crf, "passed": passed, "probe": best_probe}
 
 
@@ -928,11 +952,13 @@ def parse_progress(line: str) -> dict:
 
 
 def human_size(n: float) -> str:
+    sign = "-" if n < 0 else ""
+    n = abs(n)
     for unit in ("B", "KB", "MB", "GB", "TB"):
         if n < 1024 or unit == "TB":
-            return f"{n:.1f} {unit}"
+            return f"{sign}{n:.1f} {unit}"
         n /= 1024
-    return f"{n:.1f} TB"
+    return f"{sign}{n:.1f} TB"
 
 
 def quality_check(distorted: Path, reference: Path) -> dict:
@@ -980,6 +1006,15 @@ def quality_check(distorted: Path, reference: Path) -> dict:
     return res
 
 
+def over_size_cap(in_size: int, out_size: int, max_pct: int) -> bool:
+    """آیا خروجی از سقف حجمِ سطح سختی گذشت؟ (مبدأ باید حفظ شود)
+
+    سقف حجم فقط در جست‌وجوی نمونه‌ها اعمال نمی‌شود؛ خروجیِ نهایی هم
+    بررسی می‌شود چون پیش‌بینیِ نمونه‌ها می‌تواند کمی انحراف داشته باشد.
+    """
+    return in_size > 0 and out_size * 100 > in_size * max_pct
+
+
 def compress_one(input_path: Path, output_path: Path, profile_name: str,
                   log_cb: Optional[Callable[[str], None]] = None,
                   progress_cb: Optional[Callable[[dict], None]] = None,
@@ -1009,6 +1044,7 @@ def compress_one(input_path: Path, output_path: Path, profile_name: str,
     use_x = not vmaf_available()
     eff = effective_settings(profile, redownload, min_vmaf=min_vmaf,
                              preset=preset, priority=priority, use_xpsnr=use_x)
+    cap_pct = max_pct if max_pct is not None else eff["max_pct"]
     crf = None
     dual = (not use_x) and dual_metric_search(ab)
     if dual:
@@ -1017,8 +1053,15 @@ def compress_one(input_path: Path, output_path: Path, profile_name: str,
             "را هم‌زمان رد کند")
         res = search_crf(input_path, profile, eff, keyint=keyint,
                          ab_av1=ab, on_line=log)
+        if res.get("skip"):
+            log("ℹ مبدأ دست‌نخورده ماند — هیچ خروجی ساخته نشد")
+            return {"input": str(input_path), "status": "skipped",
+                    "reason": "no_crf_meets_targets",
+                    "seconds": round(time.time() - t0, 1)}
         crf = res.get("crf")
-        if res.get("passed"):
+        if crf is None:
+            log("↩ ادامه با جست‌وجوی خودکار ab-av1 (تک‌سنجهٔ VMAF)")
+        elif res.get("passed"):
             eff["metric"] = "vmaf+xpsnr"
     if crf is not None:
         cmd = encode_cmd(input_path, output_path, crf, profile,
@@ -1089,6 +1132,18 @@ def compress_one(input_path: Path, output_path: Path, profile_name: str,
         result["ratio_pct"] = round(100 * result["out_size"] /
                                     result["in_size"], 1)
         result["saved"] = result["in_size"] - result["out_size"]
+        # گارد حجم: خروجیِ نهایی از سقف سطح گذشت ⇒ حذف؛ مبدأ می‌ماند
+        if over_size_cap(result["in_size"], result["out_size"], cap_pct):
+            log(f"⛔ خروجی {result['ratio_pct']:g}٪ مبدأ شد — از سقف "
+                f"{cap_pct}٪ سطح گذشت؛ حذف شد و مبدأ دست‌نخورده ماند "
+                "(این منبع با این تنظیمات بی‌صرفه است)")
+            try:
+                output_path.unlink()
+            except OSError:
+                log(f"⚠ حذف خروجی بی‌صرفه ناموفق: {output_path.name}")
+            result["status"] = "skipped"
+            result["reason"] = "size_cap"
+            return result
         # پس‌بررسی تایم‌استمپ: VFR مبدأ و تعداد فریم خروجی
         try:
             src_vfr = is_vfr(input_path)
@@ -1100,13 +1155,21 @@ def compress_one(input_path: Path, output_path: Path, profile_name: str,
                     "فریم‌ها را دستی هم‌تراز کنید.")
         except Exception:
             pass
-        # بررسی تعداد فریم: افت فریم یعنی مشکلی در انکود بوده
-        try:
-            out_fr = count_frames(output_path)
-            if out_fr:
-                result["out_frames"] = out_fr
-        except Exception:
-            pass
+        # شمارش فریم فقط با تیک سنجش کیفیت (پاس دیکودِ کامل است) — و
+        # مقایسهٔ واقعی: کمتر از ~۹۸٪ فریم مبدأ یعنی افت فریم در انکود
+        if check_quality:
+            try:
+                out_fr = count_frames(output_path)
+                if out_fr:
+                    result["out_frames"] = out_fr
+                    info = video_info(input_path)
+                    want = round(info["fps"] * info["duration"]) \
+                        if info.get("fps") and info.get("duration") else 0
+                    if want and out_fr < want * 0.98:
+                        log(f"⚠ افت فریم: خروجی {out_fr} فریم در برابر "
+                            f"{want} فریم مبدأ — انکود ناقص بوده است")
+            except Exception:
+                pass
         if check_quality:
             q = quality_check(output_path, input_path)
             result["ssim"] = q.get("ssim")
