@@ -31,10 +31,12 @@ from typing import Optional
 
 from farsicompress_core import (
     PROFILES,
+    PRIORITY_LEVELS,
     REDOWNLOAD_LEVELS,
     auto_detect_profile,
     compress_one,
     count_frames,
+    effective_settings,
     human_size,
     is_vfr,
     output_container,
@@ -58,6 +60,9 @@ class Job:
     def __init__(self, path: Path, profile: str):
         self.path = path
         self.profile = profile
+        # راست‌کلیک روی ردیف = انتخاب دستی = قفل؛ ردیف‌های قفل‌نشده در
+        # لحظهٔ شروع از کمبوی «پیش‌فرض نوع محتوا» پیروی می‌کنند
+        self.locked = False
         self.status = "در انتظار"   # در انتظار/در حال اجرا/انجام شد/خطا/رد شد
         self.result: dict = {}
         self.info = video_info(path)
@@ -165,14 +170,21 @@ class App(tk.Tk):
         row3 = ttk.Frame(setfrm); row3.pack(fill="x", pady=(6, 0))
         ttk.Label(row3, text="کیفیت هدف (VMAF):").pack(side="right")
         self.vmaf_var = tk.StringVar(value="")
-        ttk.Combobox(row3, textvariable=self.vmaf_var, width=6,
-                     values=("", "92", "93", "94", "95", "96", "97", "98"),
-                     state="readonly").pack(side="right", padx=(0, 10))
+        self.vmaf_cb = ttk.Combobox(row3, textvariable=self.vmaf_var, width=6,
+                                    values=("", "92", "93", "94", "95",
+                                            "96", "97", "98"),
+                                    state="readonly")
+        self.vmaf_cb.pack(side="right", padx=(0, 10))
+        self.vmaf_cb.bind("<<ComboboxSelected>>", self._desc_refresh)
         ttk.Label(row3, text="پرستیج SVT (0=کند و دقیق تا 12=سریع):").pack(side="right")
         self.preset_var = tk.StringVar(value="")
-        ttk.Combobox(row3, textvariable=self.preset_var, width=3,
-                     values=("", "4", "5", "6", "7", "8", "9", "10"),
-                     state="readonly").pack(side="right", padx=(0, 10))
+        self.preset_cb = ttk.Combobox(row3, textvariable=self.preset_var,
+                                      width=3,
+                                      values=("", "4", "5", "6", "7", "8",
+                                              "9", "10"),
+                                      state="readonly")
+        self.preset_cb.pack(side="right", padx=(0, 10))
+        self.preset_cb.bind("<<ComboboxSelected>>", self._desc_refresh)
         self.audio_var = tk.StringVar(value="copy")
         ttk.Label(row3, text="صدا:").pack(side="right")
         ttk.Combobox(row3, textvariable=self.audio_var, width=8,
@@ -195,6 +207,19 @@ class App(tk.Tk):
         # برای انبوهِ هزارتایی روشنش غیرمنطقی است — برای فایل‌های مهم روشن کنید
         self.quality_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(row4, variable=self.quality_var).pack(side="left")
+
+        row5 = ttk.Frame(setfrm); row5.pack(fill="x", pady=(6, 0))
+        ttk.Label(row5, text="اولویت انکودر:").pack(side="right")
+        self.prio_var = tk.StringVar(value="balanced")
+        self.prio_cb = ttk.Combobox(
+            row5, textvariable=self.prio_var, width=44,
+            values=[f"{k} — {PRIORITY_LEVELS[k]['label']}"
+                    for k in PRIORITY_LEVELS],
+            state="readonly")
+        self.prio_cb.pack(side="right", padx=(0, 10))
+        self.prio_cb.bind("<<ComboboxSelected>>", self._desc_refresh)
+        ttk.Label(row5, text="معاملهٔ زمان ↔ حجم؛ فقط پریست را جابه‌جا می‌کند").pack(
+            side="right")
         # بعد از ساخته‌شدن همهٔ متغیرهای تنظیمات (پروفایل + سختی دانلود)
         self._desc_refresh()
 
@@ -312,6 +337,7 @@ class App(tk.Tk):
             for j in self.jobs:
                 if str(id(j)) == iid:
                     j.profile = key
+                    j.locked = True
                     self.tree.set(iid, "profile",
                                   PROFILES[key]["label"])
 
@@ -323,14 +349,25 @@ class App(tk.Tk):
         txt = self.redl_var.get()
         return txt.split(" ")[0] if txt else "medium"
 
+    def _prio_key(self) -> str:
+        txt = self.prio_var.get()
+        return txt.split(" ")[0] if txt else "balanced"
+
     def _desc_refresh(self, *_):
+        # برچسب «تنظیمات مؤثر»: همان اعدادی که واقعاً در دستور می‌روند —
+        # شامل انتخاب دستی کاربر، جابه‌جایی سطح سختی و اولویت انکودر
         p = PROFILES[self._sel_profile()]
-        lvl = REDOWNLOAD_LEVELS[self._redl_key()]
+        eff = effective_settings(
+            p, self._redl_key(),
+            min_vmaf=self._num(self.vmaf_var.get()),
+            preset=self._num(self.preset_var.get()),
+            priority=self._prio_key())
         self.desc_lbl.config(
-            text=f"{p['label']}: {p['desc']} — VMAF هدف {p['min_vmaf']}، "
-                 f"پرستیج {p['preset']} | دانلود مجدد {lvl['label']}: "
-                 f"هدف {lvl['vmaf_adj']:+g}± VMAF، سقف حجم "
-                 f"{lvl['max_pct']}٪")
+            text=f"{p['label']}: {p['desc']} — هدف VMAF "
+                 f"{eff['target']:g} و XPSNR {eff['xpsnr_target']:g} "
+                 f"(هر دو روی نمونه‌ها)، پرستیج مؤثر {eff['preset']}، "
+                 f"{eff['samples']} نمونهٔ {eff['sample_duration']} "
+                 f"| اولویت: {eff['priority_label']}")
 
     def _update_totals(self):
         n = len(self.jobs)
@@ -395,6 +432,25 @@ class App(tk.Tk):
             if r:
                 self.log("ℹ فایل‌های دارای خروجیِ قبلی رد می‌شوند "
                          "(برای انکود مجدد، خروجی قبلی را پاک کنید).")
+        # اعمال پیش‌فرض نوع محتوا روی ردیف‌های بدون انتخاب دستی — این‌طوری
+        # تغییرِ کمبوی پیش‌فرض بعد از افزودن فایل هم روی همان‌ها اثر می‌گذارد
+        # و ستون «نوع محتوا» همیشه همان چیزی است که واقعاً استفاده می‌شود
+        default_key = self._sel_profile()
+        n_upd = 0
+        for j in self.jobs:
+            if j.locked:
+                continue
+            new_prof = (auto_detect_profile(j.info)
+                        if default_key == "auto" else default_key)
+            if new_prof != j.profile:
+                j.profile = new_prof
+                self.tree.set(str(id(j)), "profile",
+                              PROFILES[new_prof]["label"])
+                n_upd += 1
+        if n_upd:
+            self.log(f"پروفایل {n_upd} ردیفِ بدون انتخاب دستی بر اساس "
+                     "پیش‌فرض به‌روز شد؛ برای قفل‌کردن یک ردیف روی آن "
+                     "راست‌کلیک کنید.")
         self.running = True
         self.stop_flag = False
         self.start_btn.config(state="disabled")
@@ -431,25 +487,69 @@ class App(tk.Tk):
                 self._job_q.put(job)
 
                 from farsicompress_core import (find_ab_av1, build_cmd,
+                                                encode_cmd, search_crf,
+                                                dual_metric_search,
+                                                effective_settings,
                                                 vmaf_available,
                                                 parse_line_phase,
                                                 fix_video_pts)
                 prof = PROFILES[job.profile]
                 preset = self._num(self.preset_var.get())
                 vmaf = self._num(self.vmaf_var.get())
+                use_x = not vmaf_available()
+                redl = self._redl_key()
                 try:
                     ab = find_ab_av1()
-                    cmd = build_cmd(job.path, out, prof,
-                                    preset=preset, min_vmaf=vmaf,
-                                    samples=prof.get("samples", 5),
-                                    acodec=self.audio_var.get(),
-                                    ab_av1=ab,
-                                    use_xpsnr=not vmaf_available(),
-                                    redownload=self._redl_key())
+                    eff = effective_settings(prof, redl, min_vmaf=vmaf,
+                                             preset=preset,
+                                             priority=self._prio_key(),
+                                             use_xpsnr=use_x)
+                    crf = None
+                    if not use_x and dual_metric_search(ab):
+                        self._msg_q.put(
+                            f"🔬 جست‌وجوی دو-سنجه روی نمونه‌ها — هر کاندید "
+                            f"CRF باید VMAF ≥ {eff['target']:g} و XPSNR ≥ "
+                            f"{eff['xpsnr_target']:g} را هم‌زمان رد کند")
+
+                        def _relay(line: str):
+                            self._msg_q.put(line[-500:])
+                            ph = parse_line_phase(line)
+                            if ph:
+                                self._msg_q.put(("__PHASE__", i, ph))
+
+                        res = search_crf(job.path, prof, eff, ab_av1=ab,
+                                         on_line=_relay,
+                                         should_stop=lambda: self.stop_flag)
+                        if not res:
+                            # توقف حین جست‌وجوی نمونه‌ها
+                            job.status = "متوقف"
+                            job.result = {"status": "stopped"}
+                            self._job_q.put(None)
+                            continue
+                        crf = res.get("crf")
+                    if crf is not None:
+                        cmd = encode_cmd(job.path, out, crf, prof,
+                                         preset=eff["preset"],
+                                         acodec=self.audio_var.get(),
+                                         ab_av1=ab)
+                        self._msg_q.put(f"▶ انکود کامل در crf انتخابی {crf:g}")
+                    else:
+                        cmd = build_cmd(job.path, out, prof,
+                                        preset=preset, min_vmaf=vmaf,
+                                        acodec=self.audio_var.get(),
+                                        ab_av1=ab,
+                                        use_xpsnr=use_x,
+                                        redownload=redl,
+                                        priority=self._prio_key())
                     self._proc = subprocess.Popen(
                         cmd, stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT, text=True,
                         errors="replace", cwd=str(out.parent))
+                    if any(a.startswith("ac-bias=") for a in cmd):
+                        self._msg_q.put(
+                            "🧩 SVT-AV1 ≥ 4 شناسایی شد: "
+                            + next(a for a in cmd if a.startswith("ac-bias="))
+                            + " برای حفظ جزئیات فعال است")
                 except OSError as e:
                     # مثلاً WinError 193: باینری مخصوص سیستم‌عامل دیگر
                     self._msg_q.put(
@@ -508,21 +608,27 @@ class App(tk.Tk):
                             job.result["out_frames"] = fr
                     except Exception:
                         pass
-                    # سنجش کیفیت واقعی (SSIM/PSNR) — معیار امن‌بودنِ حذف اصل
+                    # سنجش کیفیت واقعی (SSIM/PSNR/XPSNR) — معیار
+                    # امن‌بودنِ حذف اصل
                     if self.quality_var.get():
                         self._msg_q.put(
-                            f"… سنجش کیفیت (SSIM/PSNR) {job.path.name} …")
+                            f"… سنجش کیفیت (SSIM/PSNR/XPSNR) "
+                            f"{job.path.name} …")
                         try:
                             q = quality_check(out, job.path)
                             if q.get("ssim") is not None:
                                 job.result["ssim"] = q["ssim"]
                             if q.get("psnr") is not None:
                                 job.result["psnr"] = q["psnr"]
+                            if q.get("xpsnr") is not None:
+                                job.result["xpsnr"] = q["xpsnr"]
                             self._msg_q.put(
                                 f"ℹ کیفیت {job.path.name}: "
                                 f"SSIM {q.get('ssim', '؟')}"
                                 + (f" / PSNR {q['psnr']:.1f}dB"
-                                   if q.get("psnr") is not None else ""))
+                                   if q.get("psnr") is not None else "")
+                                + (f" / XPSNR {q['xpsnr']:.1f}"
+                                   if q.get("xpsnr") is not None else ""))
                         except Exception:
                             pass
                 else:
@@ -606,6 +712,10 @@ class App(tk.Tk):
                 qtxt = f"SSIM {j.result['ssim']:.4f}"
                 if j.result.get("psnr") is not None:
                     qtxt += f" / {j.result['psnr']:.1f}dB"
+            if j.result.get("xpsnr") is not None:
+                qtxt += (" / XPSNR {:.1f}".format(j.result["xpsnr"])
+                         if qtxt else
+                         f"XPSNR {j.result['xpsnr']:.1f}")
             self.tree.set(iid, "status", j.status)
             self.tree.set(iid, "quality", rtl(qtxt) if qtxt else "")
             self.tree.set(iid, "result", rtl(res) if res else "")

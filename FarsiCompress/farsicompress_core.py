@@ -57,14 +57,18 @@ PROFILES: dict[str, dict] = {
         "min_vmaf": 93, "min_xpsnr": 36,
         "preset": 6,
         "svt_args": ["tune=0", "film-grain=8"],
+        "ac_bias": 4,
         "audio": "copy",
         "desc": "انیمهٔ دستی‌کشیده با گِرین؛ سنتز گِرین جلوی نوارگذاری را می‌گیرد",
     },
     "anime3d": {
         "label": "انیمه سه‌بعدی / انیمیشن سه‌بعدی",
-        "min_vmaf": 94, "min_xpsnr": 37,
+        # VMAF روی CG صاف خوش‌بینانه نمره می‌دهد؛ هدف بالاتر از انیمهٔ
+        # دوبعدی لازم است (سطح «متوسط» → ۹۶، «غیرقابل‌جایگزین» → سقف ۹۸)
+        "min_vmaf": 96, "min_xpsnr": 38,
         "preset": 6,
         "svt_args": ["enable-tf=0", "tune=0", "enable-variance-boost=1"],
+        "ac_bias": 4,
         "samples": 5,
         "audio": "copy",
         "desc": "سطح‌های صافِ رندر CG؛ بدون گِرین، واریانس‌بوست برای گرادیان‌ها",
@@ -74,6 +78,7 @@ PROFILES: dict[str, dict] = {
         "min_vmaf": 93, "min_xpsnr": 36,
         "preset": 6,
         "svt_args": ["tune=0", "enable-variance-boost=1"],
+        "ac_bias": 4,
         "audio": "copy",
         "desc": "نوسان تیره/روشن زیاد؛ واریانس‌بوست برای سایه‌ها",
     },
@@ -107,10 +112,25 @@ REDOWNLOAD_LEVELS: dict[str, dict] = {
                "preset_add": 1, "samples": 4, "sample_duration": "15s"},
     "hard":   {"label": "سخت",
                "vmaf_adj": 1.5, "max_pct": 90,
-               "preset_add": 0, "samples": None, "sample_duration": None},
+               "preset_add": 0, "samples": 5, "sample_duration": None},
     "unique": {"label": "غیرقابل‌جایگزین",
                "vmaf_adj": 3.0, "max_pct": 95,
-               "preset_add": -1, "samples": None, "sample_duration": None},
+               "preset_add": -1, "samples": 6, "sample_duration": "25s"},
+}
+
+# اولویت انکودر: معاملهٔ زمان و حجم. فقط پریست مؤثر را جابه‌جا می‌کند —
+# «سختی دانلود مجدد» معیار کیفیت را سخت‌گیرانه‌تر می‌کند (هدف بالاتر،
+# سنجش دقیق‌تر)، «اولویت» تعیین می‌کند برای رسیدن به همان کیفیت چقدر
+# وقت بگذاریم (پریست پایین‌تر = انکودر هوشمندتر = فایل کوچک‌تر).
+PRIORITY_LEVELS: dict[str, dict] = {
+    "speed":    {"label": "سرعت بیشتر (زمان کمتر، حجم بیشتر)",
+                 "preset_add": 1},
+    "balanced": {"label": "متعادل",
+                 "preset_add": 0},
+    "size":     {"label": "حجم کمتر (زمان بیشتر، حجم کمتر)",
+                 "preset_add": -1},
+    "size_max": {"label": "حداکثر فشرده‌سازی (کندترین، کوچک‌ترین)",
+                 "preset_add": -2},
 }
 
 # پسوندهایی که کانتینرشان کدک AV1 را می‌پذیرد؛ برای بقیه (avi، ts،
@@ -208,6 +228,36 @@ def vmaf_available() -> bool:
         return "libvmaf" in out.stdout
     except Exception:
         return False
+
+
+_SVT_PROBE_CACHE: dict = {}
+
+
+def svt_param_supported(param: str) -> bool:
+    """آیا libsvtav1 این پارامتر svtav1-params را می‌شناسد؟ (کش می‌شود)
+
+    یک انکود میکروی ۳-فریمی با همان سازوکار واقعیِ ab-av1 یعنی
+    «-svtav1-params key=val» می‌زند. نکته: پارسر SVT پارامتر ناشناخته را
+    بی‌سروصدا نادیده می‌گیرد (کد خروج صفر می‌ماند)؛ تنها نشانهٔ قابل
+    اتکا هشدار «Error parsing option …» است که ffmpeg در سطح warning
+    چاپ می‌کند — پس stderr با همان سطح بررسی می‌شود. نبودنِ هشدار یعنی
+    پارامتر واقعاً اعمال شده (مثلاً ac-bias که فقط SVT-AV1 ≥ 4 دارد).
+    """
+    if param in _SVT_PROBE_CACHE:
+        return _SVT_PROBE_CACHE[param]
+    try:
+        p = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-v", "warning",
+             "-f", "lavfi", "-i", "color=c=gray:s=128x128:r=12:d=0.3",
+             "-frames:v", "3", "-c:v", "libsvtav1", "-preset", "10",
+             "-svtav1-params", param, "-f", "null", "-"],
+            capture_output=True, text=True, timeout=60)
+        ok = (p.returncode == 0
+              and "Error parsing option" not in p.stderr)
+    except Exception:
+        ok = False
+    _SVT_PROBE_CACHE[param] = ok
+    return ok
 
 LOG_RE = re.compile(
     r"crf\s+(?P<crf>[\d.]+).*?sample-mean-vmaf\s+(?P<vmaf>[\d.]+)|"
@@ -394,6 +444,17 @@ def count_frames(path: Path) -> int:
         return 0
 
 
+def _parse_pts(lines: list) -> list:
+    """تبدیل خطوط csv پکت به لیست float (مقادیر N/A رد می‌شوند)."""
+    vals = []
+    for line in lines:
+        for tok in line.split(","):
+            tok = tok.strip()
+            if tok and tok != "N/A":
+                vals.append(float(tok))
+    return vals
+
+
 def _probe_video_pts(path: Path, head: int = 100,
                      tail_from: Optional[float] = None) -> list:
     """PTSهای ویدیو مرتب‌شده (ثانیه): «head» پکت اول فایل، و اگر
@@ -406,39 +467,40 @@ def _probe_video_pts(path: Path, head: int = 100,
     (seek به نقطهٔ ثانیه‌ای به کی‌فریمِ قبل از آن نقطه می‌پرد و بین دو
     فایل ناهم‌تراز می‌شود) — برای کشف دریفت تایم‌استمپ در طول فایل
     (بازمهر VFR→CFR).
+    بعضی بیلدهای ffprobe پنجرهٔ سادهٔ «شروع تا EOF» را خالی برمی‌گردانند؛
+    برای همین پنجرهٔ انتهایی با سه استراتژی خوانده می‌شود: فرم صریحِ
+    «شروع+مدت»، فرم ساده، و در آخر خواندن کل فایل.
     """
-    ivs = [f"%+#{head}"]
+    def _pts(intervals: Optional[str]) -> list:
+        cmd = ["ffprobe", "-v", "error", "-select_streams", "v",
+               "-show_entries", "packet=pts_time", "-of", "csv=p=0"]
+        if intervals:
+            cmd += ["-read_intervals", intervals]
+        cmd.append(str(path))
+        out = subprocess.run(cmd, capture_output=True, text=True,
+                             timeout=180)
+        if out.returncode != 0:
+            raise RuntimeError((out.stderr or "ffprobe error").strip()[:200])
+        return [ln for ln in out.stdout.splitlines() if ln.strip()]
+
+    head_vals = sorted(_parse_pts(_pts(f"%+#{head}")))
+    tail_vals = []
     if tail_from is not None and tail_from > 1:
-        ivs.append(f"{tail_from:.3f}")
-    out = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "v",
-         "-show_entries", "packet=pts_time", "-of", "csv=p=0",
-         "-read_intervals", ",".join(ivs), str(path)],
-        capture_output=True, text=True, timeout=180)
-    if out.returncode != 0:
-        raise RuntimeError((out.stderr or "ffprobe error").strip()[:200])
-
-    def _parse(chunk: list) -> list:
-        vals = []
-        for line in chunk:
-            for tok in line.split(","):
-                tok = tok.strip()
-                if tok and tok != "N/A":
-                    vals.append(float(tok))
-        return vals
-
-    # خروجی csv به ترتیبِ پنجره‌هاست: «head» خط اول، بعد پنجرهٔ دومی.
-    # نکتهٔ حیاتی: seek پنجرهٔ دوم می‌تواند به کی‌فریمِ قبل از نقطهٔ
-    # خواسته‌شده برگردد و بازهٔ پنجرهٔ اول را «دوباره» بخواند (وقتی GOP
-    # از فاصله تا EOF بزرگ‌تر است، مثلاً keyint 10s در فایل ۱۲ ثانیه‌ای).
-    # مقادیر تکراری جفت‌سازی اندیس‌به‌اندیس را خراب می‌کنند؛ پس فقط
-    # مقادیرِ «بعد از» پنجرهٔ اول نگه داشته می‌شوند.
-    lines = [ln for ln in out.stdout.splitlines() if ln.strip()]
-    head_vals = sorted(_parse(lines[:head]))
-    tail_vals = _parse(lines[head:])
-    if tail_vals:
-        cut = head_vals[-1] if head_vals else float("-inf")
-        tail_vals = sorted(v for v in tail_vals if v > cut + 1e-9)
+        tail_lines: list = []
+        for spec in (f"{tail_from:.3f}%+60", f"{tail_from:.3f}", None):
+            try:
+                tail_lines = _pts(spec)
+            except Exception:
+                tail_lines = []
+            if tail_lines:
+                break
+        if tail_lines:
+            # مقادیر تکراری/هم‌پوشان با پنجرهٔ اول (برگشت seek به کی‌فریمِ
+            # قبل) جفت‌سازی اندیس‌به‌اندیس را خراب می‌کنند؛ فقط مقادیر
+            # «بعد از» پنجرهٔ اول نگه داشته می‌شوند
+            tail_vals = _parse_pts(tail_lines)
+            cut = head_vals[-1] if head_vals else float("-inf")
+            tail_vals = sorted(v for v in tail_vals if v > cut + 1e-9)
     return head_vals + tail_vals
 
 
@@ -589,45 +651,255 @@ def auto_detect_profile(info: dict) -> str:
     return "auto"
 
 
+def effective_settings(profile: dict, redownload: str,
+                       min_vmaf: Optional[float] = None,
+                       preset: Optional[int] = None,
+                       priority: str = "balanced",
+                       use_xpsnr: bool = False) -> dict:
+    """تنظیمات مؤثرِ نهایی یک فایل — منبع واحدِ حقیقت برای build_cmd،
+    برچسب تنظیمات GUI و لاگ هر ردیف.
+
+    هدف = انتخاب دستیِ کاربر یا پیش‌فرض پروفایل + جابه‌جایی سطح سختی
+    (سقف ۹۸ برای VMAF و ۴۶ برای XPSNR). پریست مؤثر = پروفایل + سطح
+    سختی + اولویت انکودر؛ اگر پریست دستی بدهید همهٔ جابه‌جایی‌ها بی‌اثر
+    می‌شوند. سنجش هرچه سطح سخت‌تر، دقیق‌تر: نمونه‌های بیشتر و طولانی‌تر
+    (۳×۱۰ث ← ۴×۱۵ث ← ۵×۲۰ث ← ۶×۲۵ث). هدف XPSNR فقط از پروفایل و سطح
+    می‌آید (انتخاب دستی کاربر فقط برای VMAF است).
+    """
+    lvl = REDOWNLOAD_LEVELS.get(redownload, REDOWNLOAD_LEVELS["medium"])
+    prio = PRIORITY_LEVELS.get(priority, PRIORITY_LEVELS["balanced"])
+    if use_xpsnr:
+        base = min_vmaf if min_vmaf is not None \
+            else profile.get("min_xpsnr", 38)
+        target = round(min(base + lvl["vmaf_adj"], 46.0), 2)
+        metric = "xpsnr"
+    else:
+        base = min_vmaf if min_vmaf is not None else profile["min_vmaf"]
+        target = round(min(base + lvl["vmaf_adj"], 98.0), 2)
+        metric = "vmaf"
+    preset_eff = preset if preset is not None else max(
+        profile["preset"] + lvl.get("preset_add", 0) + prio["preset_add"], 0)
+    return {
+        "metric": metric, "target": target, "preset": preset_eff,
+        "samples": lvl.get("samples") or profile.get("samples", 5),
+        "sample_duration": lvl.get("sample_duration") or "20s",
+        "max_pct": lvl["max_pct"],
+        "xpsnr_target": round(min(profile.get("min_xpsnr", 38)
+                                  + lvl["vmaf_adj"], 46.0), 2),
+        "level_label": lvl["label"], "priority_label": prio["label"],
+    }
+
+
+# پرچم پشتیبانی جست‌وجوی دو-سنجه در باینری ab-av1 (کش می‌شود)
+_DUAL_PROBE: dict[str, bool] = {}
+
+
+def dual_metric_search(ab_av1: str = "ab-av1") -> bool:
+    """آیا ab-av1 این بیلد از نمونه‌انکود دو-سنجه پشتیبانی می‌کند؟
+
+    جست‌وجوی دو-سنجه یعنی هر کاندید CRF در لحظهٔ نمونه‌برداری هم VMAF و
+    هم XPSNR می‌گیرد (--xpsnr --and-vmaf) و خروجی json می‌دهد. توجه:
+    خودِ auto-encode فقط تک‌سنجه تصمیم می‌گیرد (single_score در سورس
+    ab-av1 = vmaf.or(xpsnr)) و --and-vmaf آنجا فقط محاسبهٔ موازی است؛
+    پس تصمیمِ ترکیبی را حلقهٔ خودمان می‌سازد.
+    """
+    if ab_av1 in _DUAL_PROBE:
+        return _DUAL_PROBE[ab_av1]
+    try:
+        p = subprocess.run([ab_av1, "sample-encode", "--help"],
+                           capture_output=True, text=True, timeout=30)
+        txt = (p.stdout or "") + (p.stderr or "")
+        ok = ("--and-vmaf" in txt and "--xpsnr" in txt
+              and "stdout-format" in txt)
+    except Exception:
+        ok = False
+    _DUAL_PROBE[ab_av1] = ok
+    return ok
+
+
+def _probe_passes(probe: dict, eff: dict) -> bool:
+    """دروازهٔ تصمیم هر کاندید CRF: ردِ هم‌زمان هر دو هدف ادراکی + سقف حجم.
+
+    VMAF و XPSNR هر دو باید از هدف عبور کنند (هرکدام که نبود، همان‌جا
+    رد می‌شود)؛ پیش‌بینی حجم هم نباید از سقفِ سطح سختی بگذرد. سنجهٔ
+    غایب (None) در محاسبه لحاظ نمی‌شود تا نبودِ یک فیلتر همه‌چیز را
+    خراب نکند.
+    """
+    v, x, pct = probe.get("vmaf"), probe.get("xpsnr"), probe.get("sizepct")
+    if v is not None and v < eff["target"]:
+        return False
+    if x is not None and x < eff["xpsnr_target"]:
+        return False
+    if pct is not None and pct > eff["max_pct"]:
+        return False
+    return v is not None or x is not None
+
+
+def _probe_scores(input_path: Path, crf: float, profile: dict, eff: dict,
+                  keyint: str, ab_av1: str,
+                  on_line: Optional[Callable[[str], None]] = None) -> dict:
+    """یک نمونه‌انکود در crf مشخص: VMAF و XPSNR هم‌زمان (خروجی json).
+
+    با ab-av1 sample-encode --xpsnr --and-vmaf: یک پاس دیکود، دو سنجه.
+    خطوط پیشرفت sample-encode (stderr) خط‌به‌خط رله می‌شود تا نوار
+    پیشرفت و لاگ GUI در جریان بماند.
+    """
+    log = on_line or (lambda s: None)
+    cmd = [ab_av1, "sample-encode", "-i", str(input_path),
+           "--crf", f"{crf:g}", "--preset", str(eff["preset"]),
+           "--xpsnr", "--and-vmaf", "0", "--stdout-format", "json",
+           "--keyint", keyint, "--samples", str(eff["samples"]),
+           "--sample-duration", eff["sample_duration"]]
+    for a in profile["svt_args"]:
+        cmd += ["--svt", a]
+    acb = profile.get("ac_bias")
+    if acb is not None and svt_param_supported(f"ac-bias={acb}"):
+        cmd += ["--svt", f"ac-bias={acb}"]
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True,
+                                errors="replace",
+                                cwd=str(Path(input_path).parent))
+    except OSError as e:
+        log(f"✖ اجرای sample-encode ممکن نشد: {e}")
+        return {}
+    out_lines: list[str] = []
+    for line in proc.stdout:
+        line = line.rstrip()
+        if not line:
+            continue
+        if line.startswith("{"):
+            out_lines.append(line)          # json در stdout می‌آید
+        else:
+            log(line[-500:])                # بقیه: لاگ/پیشرفت
+    proc.wait()
+    raw = "\n".join(out_lines).strip()
+    try:
+        d = json.loads(raw.splitlines()[-1]) if raw else {}
+    except Exception:
+        d = {}
+    # نرمال‌سازی فیلدهای json بیلدهای مختلف
+    r = {"crf": d.get("crf", crf)}
+    if d.get("vmaf_score") is not None:
+        r["vmaf"] = round(float(d["vmaf_score"]), 2)
+    if d.get("xpsnr_score") is not None:
+        r["xpsnr"] = round(float(d["xpsnr_score"]), 2)
+    pct = d.get("predicted_encode_percent", d.get("size_percent"))
+    if pct is not None:
+        r["sizepct"] = round(float(pct), 2)
+    if d.get("predicted_encode_size") is not None:
+        r["size"] = float(d["predicted_encode_size"])
+    return r
+
+
+def search_crf(input_path: Path, profile: dict, eff: dict,
+               keyint: str = "10s", ab_av1: str = "ab-av1",
+               on_line: Optional[Callable[[str], None]] = None,
+               should_stop: Optional[Callable[[], bool]] = None,
+               probe_fn: Optional[Callable[[float], dict]] = None) -> dict:
+    """جست‌وجوی دودویی CRF با دو دروازهٔ هم‌زمان VMAF و XPSNR.
+
+    برخلاف auto-encode که تک‌سنجه تصمیم می‌گیرد، اینجا هر کاندید باید
+    «هر دو» هدف را رد کند — دقیقاً همان چیزی که سنجش هم‌زمان روی
+    نمونه‌ها می‌دهد. مرسوم‌ترین crf بزرگ (کوچک‌ترین حجم) که هر دو دروازه
+    را رد می‌کند برمی‌گردد؛ اگر حتی crf ۵ هم رد نشد، ۵ با پرچم passed=False.
+    """
+    log = on_line or (lambda s: None)
+    lo, hi = 5.0, 62.0
+    best_crf, best_probe, passed = None, None, False
+    for _ in range(10):
+        if should_stop and should_stop():
+            return {}
+        mid = round((lo + hi) / 2, 2)
+        probe = (probe_fn(mid) if probe_fn
+                 else _probe_scores(input_path, mid, profile, eff, keyint,
+                                    ab_av1, on_line=log))
+        if not probe:
+            log(f"✖ نمونه‌انکود crf {mid:g} جواب نداد — تلاش پایین‌تر")
+            hi = mid
+            continue
+        ok = _probe_passes(probe, eff)
+        parts = []
+        if probe.get("vmaf") is not None:
+            parts.append(f"VMAF {probe['vmaf']:g}")
+        if probe.get("xpsnr") is not None:
+            parts.append(f"XPSNR {probe['xpsnr']:g}")
+        sz = (f" — پیش‌بینی {probe['sizepct']:g}٪ حجم"
+              if probe.get("sizepct") is not None else "")
+        log(f"🧪 crf {mid:g} — {' / '.join(parts)} — "
+            f"{'✓ هر دو هدف رد شد' if ok else '✗ رد'}{sz}")
+        if ok:
+            best_crf, best_probe, passed = mid, probe, True
+            lo = mid
+        else:
+            hi = mid
+        if hi - lo <= 1.0:
+            break
+    if best_crf is None:
+        log("⚠ هیچ crf حتی ۵ هر دو هدف را رد نکرد؛ انکود در crf ۵ — "
+            "سقف حجم ممکن است رد شود")
+        best_crf, best_probe = 5.0, {}
+    return {"crf": best_crf, "passed": passed, "probe": best_probe}
+
+
+def encode_cmd(input_path: Path, output_path: Path, crf: float,
+               profile: dict, preset: int, keyint: str = "10s",
+               acodec: str = "copy", ab_av1: str = "ab-av1") -> list[str]:
+    """دستور انکود نهایی با crf انتخاب‌شدهٔ جست‌وجوی دو-سنجه."""
+    cmd = [ab_av1, "encode", "-i", str(input_path), "-o", str(output_path),
+           "--crf", f"{crf:g}", "--preset", str(preset),
+           "--keyint", keyint, "--acodec", acodec]
+    for a in profile["svt_args"]:
+        cmd += ["--svt", a]
+    acb = profile.get("ac_bias")
+    if acb is not None and svt_param_supported(f"ac-bias={acb}"):
+        cmd += ["--svt", f"ac-bias={acb}"]
+    return cmd
+
+
 def build_cmd(input_path: Path, output_path: Path, profile: dict,
               keyint: str = "10s", samples: Optional[int] = None,
               preset: Optional[int] = None, min_vmaf: Optional[float] = None,
               max_pct: Optional[int] = None, acodec: str = "copy",
               ab_av1: str = "ab-av1",
               use_xpsnr: bool = False,
-              redownload: str = "medium") -> list[str]:
+              redownload: str = "medium",
+              priority: str = "balanced") -> list[str]:
     """ساخت دستور ab-av1 auto-encode بر اساس پروفایل.
 
     use_xpsnr=True وقتی ffmpeg بدون libvmaf است؛ هدف‌گذاری با --min-xpsnr.
     redownload: سطح «سختی دانلود مجدد» — علاوه بر هدف کیفیت و سقف حجم،
-    شدتِ پردازش را هم تعیین می‌کند: سطح سخت‌تر = پریست دقیق‌تر و
-    نمونه‌های بیشتر/طولانی‌تر؛ سطح راحت‌تر = سریع‌ترین تنظیم برای انبوه.
+    شدتِ پردازش را هم تعیین می‌کند: سطح سخت‌تر = پریست دقیق‌تر، نمونه‌های
+    بیشتر/طولانی‌تر. priority: اولویت انکودر —
+    فقط پریست مؤثر را جابه‌جا می‌کند (سرعت در برابر حجم).
+    این تابع مسیر «پشتیبان» است؛ وقتی باینری ab-av1 از جست‌وجوی دو-سنجه
+    پشتیبانی کند، compress_one با search_crf + encode_cmd تصمیمِ ترکیبی
+    VMAF+XPSNR را در لحظهٔ نمونه‌برداری می‌گیرد.
     """
     lvl = REDOWNLOAD_LEVELS.get(redownload, REDOWNLOAD_LEVELS["medium"])
-    vmaf_base = min_vmaf if min_vmaf is not None else profile["min_vmaf"]
-    vmaf_target = min(vmaf_base + lvl["vmaf_adj"], 98.0)
-    if use_xpsnr:
-        xps_base = min_vmaf if min_vmaf is not None \
-            else profile.get("min_xpsnr", 38)
-        metric_args = ["--min-xpsnr",
-                       f"{min(xps_base + lvl['vmaf_adj'], 46.0):g}"]
-    else:
-        metric_args = ["--min-vmaf", f"{vmaf_target:g}"]
+    eff = effective_settings(profile, redownload, min_vmaf=min_vmaf,
+                             preset=preset, priority=priority,
+                             use_xpsnr=use_xpsnr)
+    metric_args = (["--min-xpsnr", f"{eff['target']:g}"] if use_xpsnr
+                   else ["--min-vmaf", f"{eff['target']:g}"])
     if max_pct is None:
-        max_pct = lvl["max_pct"]
-    # پریست مؤثر: انتخاب دستیِ کاربر بدون تغییر می‌ماند؛ پیش‌فرضِ پروفایل
-    # با جابه‌جاییِ سطح سختی تنظیم می‌شود (سخت‌تر = عدد کمتر)
-    preset_eff = preset if preset is not None \
-        else max(profile["preset"] + lvl.get("preset_add", 0), 0)
+        max_pct = eff["max_pct"]
     cmd = [ab_av1, "auto-encode", "-i", str(input_path),
            "-o", str(output_path),
-           "--preset", str(preset_eff),
+           "--preset", str(eff["preset"]),
            *metric_args,
            "--max-encoded-percent", str(max_pct),
            "--keyint", keyint,
            "--acodec", acodec, "--scd", "true", "--verify"]
     for a in profile["svt_args"]:
         cmd += ["--svt", a]
+    # AC Bias (SVT-AV1 ≥ 4): انرژی فرکانس‌بالای جزئیات را در نرخ-اعوجاج
+    # حفظ می‌کند — دقیقاً ضدِ «نرم‌شدن جزئیات» در انیمه/فیلم. روی بیلد
+    # قدیمی (بدون این پارامتر) با همان انکود میکرو تشخیص داده می‌شود و
+    # خودکار خاموش می‌ماند.
+    acb = profile.get("ac_bias")
+    if acb is not None and svt_param_supported(f"ac-bias={acb}"):
+        cmd += ["--svt", f"ac-bias={acb}"]
     if samples is None:
         samples = lvl.get("samples") or profile.get("samples", 5)
     if samples:
@@ -664,29 +936,45 @@ def human_size(n: float) -> str:
 
 
 def quality_check(distorted: Path, reference: Path) -> dict:
-    """سنجش کیفیت پس از انکود: SSIM و PSNR در «یک» پاس دیکود.
+    """سنجش کیفیت پس از انکود: SSIM، PSNR و XPSNR در «یک» پاس دیکود.
 
-    زنجیرهٔ [dis][ref]ssim[d];[d][ref]psnr هر دو متریک را با یک بار
-    خواندنِ هر دو فایل محاسبه می‌کند (فیلتر ssim ورودی اول را عبور
-    می‌دهد) — تقریباً نصف زمانِ دو اجرای جدا.
-    خروجی SSIM به‌صورت «All:0.99…» و PSNR به‌صورت «average:45.7…»
-    در stderr چاپ می‌شود.
+    زنجیرهٔ [dis][ref]ssim[d];[d][ref]psnr[d2];[d2][ref]xpsnr هر سه متریک
+    را با یک بار خواندنِ هر دو فایل محاسبه می‌کند (هر فیلتر ویدیو را
+    عبور می‌دهد). XPSNR (ffmpeg ≥ 6.1) وزن‌دهی ادراکی دارد و برای
+    انیمه/CG معیار قابل‌اعتمادتری از PSNR خام است — VMAF مدلِ v0 روی
+    محتوای CG نمرهٔ خوش‌بینانه می‌دهد. اگر فیلتر xpsnr در ffmpeg موجود
+    نباشد، همان زنجیرهٔ SSIM+PSNR اجرا می‌شود.
+    خروجی SSIM به‌صورت «All:0.99…»، PSNR به‌صورت «average:45.7…» و
+    XPSNR به‌صورت «y: 43.8…» در stderr چاپ می‌شود.
     """
     res = {}
-    try:
-        out = subprocess.run(
+
+    def _run(chain: str):
+        return subprocess.run(
             ["ffmpeg", "-hide_banner", "-nostats",
              "-i", str(distorted), "-i", str(reference),
-             "-lavfi", "[0:v][1:v]ssim[d];[d][1:v]psnr",
-             "-f", "null", "-"],
-            capture_output=True, text=True, timeout=3600,
-        )
-        m = re.search(r"SSIM.*?All:([\d.]+)", out.stderr)
+             "-lavfi", chain, "-f", "null", "-"],
+            capture_output=True, text=True, timeout=3600).stderr
+
+    base = "[0:v][1:v]ssim[d];[d][1:v]psnr"
+    chain3 = "[0:v][1:v]ssim[d];[d][1:v]psnr[d2];[d2][1:v]xpsnr"
+    try:
+        err = _run(chain3)
+        if "No such filter" in err or "Filter not found" in err:
+            err = _run(base)
+    except Exception:
+        return res
+    try:
+        m = re.search(r"SSIM.*?All:([\d.]+)", err)
         if m:
             res["ssim"] = float(m.group(1))
-        m = re.search(r"PSNR.*?average:([\d.]+)", out.stderr)
+        m = re.search(r"PSNR.*?average:([\d.]+)", err)
         if m:
             res["psnr"] = float(m.group(1))
+        # XPSNR فقط y (روشنایی) گزارش می‌شود — وزن اصلی ادراک
+        m = re.search(r"XPSNR\s+y:\s*([\d.]+)", err)
+        if m:
+            res["xpsnr"] = float(m.group(1))
     except Exception:
         pass
     return res
@@ -700,8 +988,15 @@ def compress_one(input_path: Path, output_path: Path, profile_name: str,
                   keyint: str = "10s", samples: Optional[int] = None,
                   max_pct: Optional[int] = None, acodec: str = "copy",
                   check_quality: bool = True,
-                  redownload: str = "medium") -> dict:
-    """فشرده‌سازی یک فایل. خروجی: دیکشنری نتیجه. اصل فایل دست‌نخورده می‌ماند."""
+                  redownload: str = "medium",
+                  priority: str = "balanced") -> dict:
+    """فشرده‌سازی یک فایل. خروجی: دیکشنری نتیجه. اصل فایل دست‌نخورده می‌ماند.
+
+    وقتی باینری ab-av1 پشتیبانی کند، جست‌وجوی CRF با «دو-سنجهٔ هم‌زمان»
+    انجام می‌شود: هر کاندید در همان نمونه‌برداری هم VMAF و هم XPSNR
+    می‌گیرد و فقط با ردِ هر دو هدف + سقف حجم قبول است. هیچ سنجش یا
+    تکرارِ اضافه‌ای بعد از انکودِ کامل انجام نمی‌شود.
+    """
     profile = PROFILES[profile_name]
     ab = find_ab_av1()
     t0 = time.time()
@@ -712,11 +1007,41 @@ def compress_one(input_path: Path, output_path: Path, profile_name: str,
         return {"status": "skipped", "input": str(input_path)}
 
     use_x = not vmaf_available()
-    cmd = build_cmd(input_path, output_path, profile, keyint=keyint,
-                    samples=samples, preset=preset, min_vmaf=min_vmaf,
-                    max_pct=max_pct, acodec=acodec, ab_av1=ab,
-                    use_xpsnr=use_x, redownload=redownload)
+    eff = effective_settings(profile, redownload, min_vmaf=min_vmaf,
+                             preset=preset, priority=priority, use_xpsnr=use_x)
+    crf = None
+    dual = (not use_x) and dual_metric_search(ab)
+    if dual:
+        log(f"🔬 جست‌وجوی دو-سنجه روی نمونه‌ها — هر کاندید باید "
+            f"VMAF ≥ {eff['target']:g} و XPSNR ≥ {eff['xpsnr_target']:g} "
+            "را هم‌زمان رد کند")
+        res = search_crf(input_path, profile, eff, keyint=keyint,
+                         ab_av1=ab, on_line=log)
+        crf = res.get("crf")
+        if res.get("passed"):
+            eff["metric"] = "vmaf+xpsnr"
+    if crf is not None:
+        cmd = encode_cmd(input_path, output_path, crf, profile,
+                         preset=eff["preset"], keyint=keyint,
+                         acodec=acodec, ab_av1=ab)
+        log(f"▶ انکود کامل در crf انتخابی {crf:g}")
+    else:
+        cmd = build_cmd(input_path, output_path, profile, keyint=keyint,
+                        samples=samples, preset=preset, min_vmaf=min_vmaf,
+                        max_pct=max_pct, acodec=acodec, ab_av1=ab,
+                        use_xpsnr=use_x, redownload=redownload,
+                        priority=priority)
+    metric_txt = (f"VMAF ≥ {eff['target']:g} و XPSNR ≥ "
+                  f"{eff['xpsnr_target']:g} (دو-سنجهٔ نمونه‌ها)"
+                  if dual else f"{eff['metric'].upper()} {eff['target']:g}")
     log("دستور: " + " ".join(cmd[:8]) + " …")
+    log(f"⚙ پروفایل «{profile['label']}» | سطح «{eff['level_label']}» | "
+        f"هدف {metric_txt} | پرستیج {eff['preset']} | "
+        f"{eff['samples']} نمونهٔ {eff['sample_duration']} | "
+        f"اولویت: {eff['priority_label']}")
+    if any(a.startswith("ac-bias=") for a in cmd):
+        log(f"🧩 SVT-AV1 ≥ 4 شناسایی شد: {next(a for a in cmd if a.startswith('ac-bias='))} "
+            "برای حفظ جزئیات فعال است")
 
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
@@ -756,7 +1081,10 @@ def compress_one(input_path: Path, output_path: Path, profile_name: str,
         "returncode": rc, "seconds": round(time.time() - t0, 1),
         "in_size": input_path.stat().st_size,
         "out_size": output_path.stat().st_size if ok else 0,
+        "search": ("dual" if dual else ("xpsnr" if use_x else "vmaf")),
     }
+    if crf is not None:
+        result["crf"] = crf
     if ok:
         result["ratio_pct"] = round(100 * result["out_size"] /
                                     result["in_size"], 1)
@@ -783,6 +1111,12 @@ def compress_one(input_path: Path, output_path: Path, profile_name: str,
             q = quality_check(output_path, input_path)
             result["ssim"] = q.get("ssim")
             result["psnr"] = q.get("psnr")
+            result["xpsnr"] = q.get("xpsnr")
+            # فقط یادآوری — بدون پاس اضافه و بدون تکرار انکود
+            if isinstance(result.get("xpsnr"), (int, float)) \
+                    and result["xpsnr"] < 42:
+                log(f"ℹ XPSNR کلِ خروجی {result['xpsnr']:.2f} است — "
+                    "پایین‌تر از حد معمول؛ جزئیات ستون کیفیت را ببینید")
     if result["status"] != "ok" and output_path.exists():
         # خروجی ناقص را پاک کن تا اجرای بعدی به‌اشتباه «موجود/انجام‌شده»
         # تلقی‌اش نکند (هم‌ارز رفتار _rm در GUI)
@@ -815,6 +1149,10 @@ def main() -> int:
                     default="medium",
                     help="سختی دانلود مجدد: هدف کیفیت و سقف حجم را "
                          "مستقل از پروفایل تنظیم می‌کند")
+    ap.add_argument("--priority", choices=list(PRIORITY_LEVELS),
+                    default="balanced",
+                    help="اولویت انکودر: سرعت در برابر حجم (فقط پریست را "
+                         "جابه‌جا می‌کند)")
     ap.add_argument("--no-recursive", action="store_true")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
@@ -841,6 +1179,7 @@ def main() -> int:
                          keyint=args.keyint, samples=args.samples,
                          max_pct=args.max_encoded_percent,
                          acodec=args.acodec,
+                         priority=args.priority,
                          redownload=args.redownload)
         results.append(r)
         print(json.dumps(r, ensure_ascii=False))
